@@ -959,6 +959,7 @@ namespace MWLua
             localData[id] = std::move(data);
         }
 
+        mLua.invalidateOpsLookup(); // OPENMW_LUA_TIMING_V2
         initConfiguration(true);
 
         mMenuScripts.removeAllScripts();

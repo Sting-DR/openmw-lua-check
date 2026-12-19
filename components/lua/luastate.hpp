@@ -163,6 +163,7 @@ namespace LuaUtil
         void dropScriptCache() { mCompiledScripts.clear(); }
 
         void finishOpsFrame() noexcept { mOpsRecorder.frame(); }
+        void invalidateOpsLookup() noexcept { mOpsRecorder.invalidateLookup(); }
         const ScriptsConfiguration& getConfiguration() const { return *mConf; }
 
         // Load internal Lua library. All libraries are loaded in one sandbox and shouldn't be exposed to scripts
@@ -265,6 +266,10 @@ namespace LuaUtil
             luaState->mActiveScriptIdStack.push_back(scriptId);
             luaState->mWatchdogInstructionCounter = 0;
         }
+        // OPENMW_LUA_TIMING_V2
+        LuaOpsRecorder::CallScope timing(luaState ? &luaState->mOpsRecorder : nullptr, scriptId.mIndex, [&]() -> decltype(auto) {
+            return (luaState->getConfiguration()[scriptId.mIndex].mScriptPath.value());
+        });
         try
         {
             auto res = LuaState::throwIfError(fn(std::forward<Args>(args)...));
