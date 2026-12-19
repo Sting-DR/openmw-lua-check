@@ -2,7 +2,6 @@
 #define COMPONENTS_LUA_LUASTATE_H
 
 #include <filesystem>
-#include "luaopsrecorder.hpp" // OPENMW_LUA_OPS_RECORDER
 #include <map>
 #include <typeinfo>
 
@@ -11,6 +10,7 @@
 #include <components/vfs/pathutil.hpp>
 
 #include "configuration.hpp"
+#include "luaopsrecorder.hpp" // OPENMW_LUA_PROFILER_V3
 #include "luastateptr.hpp"
 
 namespace VFS
@@ -28,6 +28,7 @@ namespace LuaUtil
     {
         ScriptsContainer* mContainer = nullptr;
         int mIndex = -1; // index in LuaUtil::ScriptsConfiguration
+        std::string_view mProfileHandler = "callback";
     };
 
     struct LuaStateSettings
@@ -160,10 +161,19 @@ namespace LuaUtil
             const std::string& envName = "unnamed", const std::map<std::string, sol::main_object>& packages = {},
             const sol::main_object& hiddenData = sol::nil);
 
+        std::string profilerName(int index) const;
+        LuaOpsRecorder& profiler() noexcept { return mOpsRecorder; }
+        void finishOpsFrame() noexcept
+        {
+            if (sProfilerEnabled) mOpsRecorder.frame(mTotalMemoryUsage);
+        }
+        std::string profileCommand(const std::string& command)
+        {
+            return mOpsRecorder.command(command, mTotalMemoryUsage);
+        }
+
         void dropScriptCache() { mCompiledScripts.clear(); }
 
-        void finishOpsFrame() noexcept { mOpsRecorder.frame(); }
-        void invalidateOpsLookup() noexcept { mOpsRecorder.invalidateLookup(); }
         const ScriptsConfiguration& getConfiguration() const { return *mConf; }
 
         // Load internal Lua library. All libraries are loaded in one sandbox and shouldn't be exposed to scripts
@@ -266,10 +276,10 @@ namespace LuaUtil
             luaState->mActiveScriptIdStack.push_back(scriptId);
             luaState->mWatchdogInstructionCounter = 0;
         }
-        // OPENMW_LUA_TIMING_V2
-        LuaOpsRecorder::CallScope timing(luaState ? &luaState->mOpsRecorder : nullptr, scriptId.mIndex, [&]() -> decltype(auto) {
-            return (luaState->getConfiguration()[scriptId.mIndex].mScriptPath.value());
-        });
+        LuaOpsRecorder::CallScope timing(luaState ? &luaState->mOpsRecorder : nullptr, scriptId.mIndex,
+            scriptId.mProfileHandler, [&]() -> decltype(auto) {
+                return luaState->profilerName(scriptId.mIndex);
+            });
         try
         {
             auto res = LuaState::throwIfError(fn(std::forward<Args>(args)...));

@@ -265,7 +265,7 @@ namespace LuaUtil
         {
             try
             {
-                LuaUtil::call({ this, scriptId }, *script.mOnOverride, *prev->mInterface);
+                LuaUtil::call({ this, scriptId, HANDLER_INTERFACE_OVERRIDE }, *script.mOnOverride, *prev->mInterface);
             }
             catch (std::exception& e)
             {
@@ -276,7 +276,7 @@ namespace LuaUtil
         {
             try
             {
-                LuaUtil::call({ this, nextId }, *next->mOnOverride, *script.mInterface);
+                LuaUtil::call({ this, nextId, HANDLER_INTERFACE_OVERRIDE }, *next->mOnOverride, *script.mInterface);
             }
             catch (std::exception& e)
             {
@@ -316,7 +316,7 @@ namespace LuaUtil
                     prevInterface = *prev->mInterface;
                 try
                 {
-                    LuaUtil::call({ this, nextId }, *next->mOnOverride, prevInterface);
+                    LuaUtil::call({ this, nextId, HANDLER_INTERFACE_OVERRIDE }, *next->mOnOverride, prevInterface);
                 }
                 catch (std::exception& e)
                 {
@@ -373,7 +373,7 @@ namespace LuaUtil
                 const Handler& h = list[i - 1];
                 try
                 {
-                    sol::object res = LuaUtil::call({ this, h.mScriptId }, h.mFn, object);
+                    sol::object res = LuaUtil::call({ this, h.mScriptId, eventName }, h.mFn, object);
                     if (res.is<bool>() && !res.as<bool>())
                         break; // Skip other handlers if 'false' was returned.
                 }
@@ -396,7 +396,7 @@ namespace LuaUtil
     {
         try
         {
-            LuaUtil::call({ this, scriptId }, onInit, deserialize(view.sol(), data, mSerializer));
+            LuaUtil::call({ this, scriptId, HANDLER_INIT }, onInit, deserialize(view.sol(), data, mSerializer));
         }
         catch (std::exception& e)
         {
@@ -451,7 +451,7 @@ namespace LuaUtil
             {
                 try
                 {
-                    sol::object state = LuaUtil::call({ this, scriptId }, *script.mOnSave);
+                    sol::object state = LuaUtil::call({ this, scriptId, HANDLER_SAVE }, *script.mOnSave);
                     savedScript.mData = serialize(state, mSerializer);
                 }
                 catch (std::exception& e)
@@ -581,7 +581,7 @@ namespace LuaUtil
                     {
                         sol::object state = deserialize(view.sol(), scriptInfo.mSavedData->mData, mSerializer);
                         sol::object initializationData = deserialize(view.sol(), scriptInfo.mInitData, mSerializer);
-                        LuaUtil::call({ this, scriptId }, *onLoad, state, initializationData);
+                        LuaUtil::call({ this, scriptId, HANDLER_LOAD }, *onLoad, state, initializationData);
                     }
                     catch (std::exception& e)
                     {
@@ -752,12 +752,12 @@ namespace LuaUtil
                 auto it = script.mRegisteredCallbacks.find(callbackName);
                 if (it == script.mRegisteredCallbacks.end())
                     throw std::logic_error("Callback '" + callbackName + "' doesn't exist");
-                LuaUtil::call({ this, t.mScriptId }, it->second, t.mArg);
+                LuaUtil::call({ this, t.mScriptId, "timer" }, it->second, t.mArg);
             }
             else
             {
                 int64_t id = std::get<int64_t>(t.mCallback);
-                LuaUtil::call({ this, t.mScriptId }, script.mTemporaryCallbacks.at(id));
+                LuaUtil::call({ this, t.mScriptId, "timer" }, script.mTemporaryCallbacks.at(id));
                 script.mTemporaryCallbacks.erase(id);
             }
         }

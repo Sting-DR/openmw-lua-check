@@ -1,7 +1,8 @@
-// OpenMW Lua operations and exclusive callback wall-time recorder (v2).
+// OpenMW Lua profiler v3. The Lua state is serialized by OpenMW.
+// Only the writer thread touches the files. It sees immutable names and copied counters.
 #pragma once
-
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -13,274 +14,333 @@
 #include <locale>
 #include <map>
 #include <mutex>
-#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <stdexcept>
-#include <utility>
 #include <thread>
+#include <utility>
 #include <vector>
-#include <atomic>
 
 namespace LuaUtil
 {
     class LuaOpsRecorder
     {
+        using U = std::uint64_t;
         using Clock = std::chrono::steady_clock;
-        using Count = std::uint64_t;
+        using Point = Clock::time_point;
+        static U ns(Clock::duration d) noexcept
+        {
+            return static_cast<U>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+        }
+        static double ms(U n) noexcept { return static_cast<double>(n) / 1000000.; }
+        struct Cpu
+        {
+            U time = 0, cycles = 0;
+            bool valid = false;
+        };
+        static Cpu threadCpu() noexcept;
+        static U delta(U newer, U older) noexcept { return newer >= older ? newer - older : 0; }
+
+        struct Data
+        {
+            U ops = 0, wall = 0, cpu = 0, cycles = 0, calls = 0, longest = 0, bytes = 0, growths = 0, failed = 0;
+            void add(const Data& d) noexcept
+            {
+                ops += d.ops;
+                wall += d.wall;
+                cpu += d.cpu;
+                cycles += d.cycles;
+                calls += d.calls;
+                longest = std::max(longest, d.longest);
+                bytes += d.bytes;
+                growths += d.growths;
+                failed += d.failed;
+            }
+        };
+        struct Script;
         struct Slot
         {
-            std::string name;
-            Count frame = 0, window = 0, peak = 0, peakFrame = 0;
-            // Time in nanoseconds, charged exclusively to the innermost attributed call.
-            Count frameTime = 0, windowTime = 0, peakTime = 0, peakTimeFrame = 0;
-            Count frameCalls = 0, windowCalls = 0, frameCallPeak = 0, callPeak = 0, callPeakFrame = 0;
+            const Script* owner;
+            const std::string label;
+            Data data{};
+            bool touched = false;
         };
-        struct Batch { std::string summary, spikes; };
-
-        bool mStarted = false, mEnabled = false, mTiming = false;
-        struct TimingContext
+        struct Script
         {
-            Clock::time_point start;
-            Clock::duration children{};
-            TimingContext* parent = nullptr;
+            const std::string name;
+            std::map<std::string, Slot, std::less<>> slots;
+            Slot* last = nullptr;
+            explicit Script(std::string_view n)
+                : name(n)
+            {
+            }
         };
-        TimingContext* mCurrentCall = nullptr;
-        std::atomic<bool> mWriterFailed{false};
+        struct Context
+        {
+            Slot* slot = nullptr;
+            Context* parent = nullptr;
+            Point start{};
+            Cpu before{};
+            U nestedNs = 0, nestedCpu = 0, nestedCycles = 0;
+            bool cpuError = false;
+        };
+        struct Sample
+        {
+            const Slot* slot;
+            Data data;
+        };
+        struct Frame
+        {
+            U number = 0, elapsed = 0, duration = 0, gc = 0, steps = 0, full = 0, heap = 0, otherBytes = 0;
+            std::size_t end = 0;
+            std::string mark;
+        };
+        struct Batch
+        {
+            std::vector<Frame> frames;
+            std::vector<Sample> samples;
+            U dropped = 0, lostFrames = 0, segment = 0;
+        };
+        struct Stats
+        {
+            Data sum{};
+            U peakOps = 0, opsFrame = 0, peakWall = 0, wallFrame = 0, callFrame = 0;
+            std::vector<U> series;
+            void merge(const Data& d, U number, std::size_t offset, bool samples)
+            {
+                if (d.ops > peakOps)
+                {
+                    peakOps = d.ops;
+                    opsFrame = number;
+                }
+                if (d.wall > peakWall)
+                {
+                    peakWall = d.wall;
+                    wallFrame = number;
+                }
+                if (d.longest > sum.longest)
+                    callFrame = number;
+                sum.add(d);
+                if (samples)
+                {
+                    series.resize(offset + 1);
+                    series[offset] = d.wall;
+                }
+            }
+        };
+
+        bool mStarted = false, mArmed = false, mActive = false, mTiming = false, mCpu = false;
+        bool mAlloc = false, mHandlers = false, mSeries = false, mDetailed = false;
+        U mInterval = 1000, mSpikeOps = 10000, mSpikeMs = 30, mSpikeLuaMs = 5, mSpikeGcMs = 2, mSpikeKB = 0;
+        U mSession = 0, mFrame = 0, mSegment = 0, mDropped = 0, mLostFrames = 0;
+        Point mStart{}, mLast{}, mWindow{};
+        Frame mPending{};
+        Context* mCurrent = nullptr;
+        std::map<std::string, Script, std::less<>> mScripts;
+        std::vector<Script*> mCache;
+        std::vector<Slot*> mTouched;
+        Batch mBatch;
         std::filesystem::path mPath;
-        std::thread mWriter;
         std::mutex mMutex;
         std::condition_variable mReady;
         std::deque<Batch> mQueue;
         bool mStop = false;
-        Count mDropped = 0, mDroppedSpikes = 0;
-        std::map<std::string, Slot, std::less<>> mSlots;
-        std::vector<Slot*> mLookup, mTouched, mWindowSlots;
-        std::string mSpikes;
-        Clock::time_point mStart, mLast, mWindowStart;
-        Count mSession = 0, mFrame = 0, mFrames = 0, mTotal = 0, mPeak = 0, mPeakFrame = 0;
-        double mMaxFrameMs = 0;
-        Count mTotalTime = 0, mPeakTime = 0, mPeakTimeFrame = 0;
-        Count mTotalCalls = 0, mCallPeak = 0, mCallPeakFrame = 0, mWindowSpikeFrames = 0;
-        Count mInterval = 1000, mSpikeOps = 50000, mSpikeMs = 50, mSpikeLuaMs = 5;
+        std::atomic<bool> mFailed{ false };
+        std::thread mWriter;
 
-        static Count setting(const char* key, Count fallback, Count minimum, Count maximum)
+        static U setting(const char* suffix, U fallback, U maximum = 1)
         {
-            const char* s = std::getenv(key);
-            if (!s || !*s) return fallback;
+            auto key = std::string("OPENMW_LUA_OPS_") + suffix;
+            const char* s = std::getenv(key.c_str());
+            if (!s || !*s)
+                return fallback;
             char* end = nullptr;
-            const auto n = std::strtoull(s, &end, 10);
-            return *end || n < minimum || n > maximum ? fallback : n;
-        }
-        static double ms(Clock::duration d)
-        {
-            return std::chrono::duration<double, std::milli>(d).count();
-        }
-        static double nsToMs(Count ns) { return ns / 1000000.0; }
-        template<class Path>
-        Slot* lookup(int index, Path&& path)
-        {
-            const auto i = static_cast<std::size_t>(index);
-            if (i >= mLookup.size()) mLookup.resize(i + 1, nullptr);
-            Slot*& slot = mLookup[i];
-            if (!slot)
-            {
-                const auto& resolvedPath = path();
-                const std::string_view name = resolvedPath;
-                auto it = mSlots.find(name);
-                if (it == mSlots.end())
-                {
-                    std::string key(name);
-                    it = mSlots.try_emplace(key, Slot{key}).first;
-                }
-                slot = &it->second;
-            }
-            return slot;
-        }
-        void touch(Slot* slot)
-        {
-            if (!slot->frame && !slot->frameCalls) mTouched.push_back(slot);
-        }
-        static std::string quote(const std::string& value)
-        {
-            std::string s = "\"";
-            for (char c : value) {
-                if (c == '"') s += '"';
-                s += c;
-            }
-            return s + '"';
+            const auto v = std::strtoull(s, &end, 10);
+            return *end || v > maximum ? fallback : v;
         }
         void fail() noexcept
         {
-            mEnabled = false;
-            std::cerr << "Lua ops recorder disabled after an error\n";
+            mActive = mArmed = false;
+            std::cerr << "Lua profiler disabled after a recorder error\n";
         }
-        void writer() noexcept
+        static std::string quote(std::string_view name)
         {
-            try
+            std::string s = "\"";
+            // Spreadsheet readers may evaluate formula-like marker or event names.
+            if (!name.empty() && std::string_view("=+-@\t\r\n").find(name.front()) != std::string_view::npos)
+                s += '\'';
+            for (char c : name)
             {
-                auto spikePath = mPath;
-                spikePath.replace_filename(mPath.stem().native() +
-                    std::filesystem::path("_spikes.csv").native());
-                // Never silently overwrite a previous capture.
-                if (std::filesystem::exists(mPath) || std::filesystem::exists(spikePath))
-                    throw std::runtime_error("output already exists");
-                std::ofstream summary(mPath), spikes(spikePath);
-                if (!summary || !spikes) throw std::runtime_error("cannot open output");
-                summary << "session_unix_ms,elapsed_ms,window_ms,frames,max_frame_ms,script,observed_ops,ops_per_second,peak_frame_ops,peak_frame,dropped_windows,dropped_spike_frames,timing_enabled,script_time_ms,script_ms_per_second,peak_frame_script_ms,peak_script_time_frame,calls,peak_call_ms,peak_call_frame\n";
-                spikes << "session_unix_ms,elapsed_ms,frame,frame_ms,total_frame_ops,script,frame_ops,timing_enabled,total_script_ms,script_ms,calls,peak_call_ms\n";
-                summary.flush(); spikes.flush();
-                for (;;)
+                if (c == '"')
+                    s += '"';
+                s += c == '\n' || c == '\r' || c == '\0' ? ' ' : c;
+            }
+            s += '"';
+            return s;
+        }
+        template <class Path>
+        Slot* resolve(int index, std::string_view handler, Path&& path)
+        {
+            const auto i = static_cast<std::size_t>(index);
+            if (i >= mCache.size())
+                mCache.resize(i + 1, nullptr);
+            Script*& script = mCache[i];
+            if (!script)
+            {
+                const auto& resolved = path();
+                std::string_view name = resolved;
+                auto it = mScripts.find(name);
+                if (it == mScripts.end())
+                    it = mScripts.try_emplace(std::string(name), name).first;
+                script = &it->second;
+            }
+            if (!mHandlers)
+                handler = "*";
+            else if (handler.empty())
+                handler = "callback";
+            Slot* s = script->last;
+            if (!s || s->label != handler)
+            {
+                auto& slots = script->slots;
+                auto it = slots.find(handler);
+                if (it == slots.end())
                 {
-                    Batch batch;
-                    {
-                        std::unique_lock<std::mutex> lock(mMutex);
-                        mReady.wait(lock, [&]{ return mStop || !mQueue.empty(); });
-                        if (mQueue.empty()) break;
-                        batch = std::move(mQueue.front());
-                        mQueue.pop_front();
-                    }
-                    summary << batch.summary;
-                    spikes << batch.spikes;
-                    summary.flush(); spikes.flush();
-                    if (!summary || !spikes) throw std::runtime_error("write failed");
+                    if (slots.size() >= 256 || handler.size() > 256)
+                        handler = "<other>";
+                    it = slots.try_emplace(std::string(handler), Slot{ script, std::string(handler) }).first;
+                }
+                s = script->last = &it->second;
+            }
+            if (!s->touched)
+            {
+                mTouched.push_back(s);
+                s->touched = true;
+            }
+            return s;
+        }
+        void flush(bool final = false)
+        {
+            if (mBatch.frames.empty())
+                return;
+            mBatch.dropped = mDropped;
+            mBatch.lostFrames = mLostFrames;
+            mBatch.segment = mSegment;
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                if (mQueue.size() < 8 || (final && mQueue.size() == 8))
+                    mQueue.push_back(std::move(mBatch));
+                else
+                {
+                    ++mDropped;
+                    mLostFrames += mBatch.frames.size();
                 }
             }
-            catch (const std::exception& e)
-            {
-                mWriterFailed = true;
-                std::cerr << "Lua ops recorder: " << e.what() << '\n';
-            }
-            catch (...) { mWriterFailed = true; }
+            mBatch = Batch{};
+            mReady.notify_one();
         }
-        void start()
+        void finish(Point now, U heap, bool force)
+        {
+            if (!mActive || mCurrent)
+                return;
+            if (mFailed)
+            {
+                fail();
+                return;
+            }
+            if (force && mTouched.empty() && !mPending.steps && !mPending.full && mPending.mark.empty()
+                && !mPending.otherBytes)
+            {
+                flush(true);
+                return;
+            }
+            for (Slot* s : mTouched)
+            {
+                if (s->data.ops || s->data.calls || s->data.bytes)
+                    mBatch.samples.push_back({ s, s->data });
+                s->data = Data{};
+                s->touched = false;
+            }
+            mTouched.clear();
+            mPending.number = ++mFrame;
+            mPending.duration = ns(now - mLast);
+            mPending.elapsed = ns(now - mStart);
+            mPending.heap = heap;
+            mPending.end = mBatch.samples.size();
+            mBatch.frames.push_back(std::move(mPending));
+            mPending = Frame{};
+            mLast = now;
+            if (force || ms(ns(now - mWindow)) >= mInterval || mBatch.frames.size() >= 2048
+                || mBatch.samples.size() >= 65536)
+            {
+                flush(force);
+                mWindow = now;
+            }
+        }
+        void start(Point now)
         {
             mStarted = true;
-            const char* path = std::getenv("OPENMW_LUA_OPS_LOG");
-            if (!path || !*path) return;
 #ifdef _WIN32
-            const wchar_t* widePath = _wgetenv(L"OPENMW_LUA_OPS_LOG");
-            mPath = widePath ? std::filesystem::path(widePath) : std::filesystem::path(path);
+            const auto* p = _wgetenv(L"OPENMW_LUA_OPS_LOG");
 #else
-            mPath = std::filesystem::path(path);
+            const auto* p = std::getenv("OPENMW_LUA_OPS_LOG");
 #endif
-            mInterval = setting("OPENMW_LUA_OPS_INTERVAL_MS", 1000, 100, 60000);
-            mSpikeOps = setting("OPENMW_LUA_OPS_SPIKE_OPS", 50000, 0, 1000000000);
-            mSpikeMs = setting("OPENMW_LUA_OPS_SPIKE_MS", 50, 0, 600000);
-            mTiming = setting("OPENMW_LUA_OPS_TIMING", 1, 0, 1) != 0;
-            mSpikeLuaMs = setting("OPENMW_LUA_OPS_SPIKE_LUA_MS", 5, 0, 600000);
-            mSession = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            mStart = mLast = mWindowStart = Clock::now();
-            mWriter = std::thread([this]{ writer(); });
-            mEnabled = true;
+            if (!p || !*p)
+                return;
+            mPath = std::filesystem::path(p);
+            mTiming = setting("TIMING", 1) != 0;
+            mCpu = mTiming && setting("CPU", 1);
+            mAlloc = mTiming && setting("ALLOC", 1);
+            mDetailed = setting("DETAILED", 0) != 0;
+            mHandlers = mDetailed && mTiming && setting("HANDLERS", 1);
+            mSeries = mTiming && setting("SERIES", 1);
+            mInterval = std::max<U>(100, setting("INTERVAL_MS", 1000, 60000));
+            mSpikeOps = setting("SPIKE_OPS", 10000, 1000000000);
+            mSpikeMs = setting("SPIKE_MS", 30, 600000);
+            mSpikeLuaMs = setting("SPIKE_LUA_MS", 5, 600000);
+            mSpikeGcMs = setting("SPIKE_GC_MS", 2, 600000);
+            mSpikeKB = setting("SPIKE_KB", 0, 1000000000);
+            mSession = static_cast<U>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+            mStart = mLast = mWindow = now;
+            mActive = !setting("PAUSED", 0);
+            mSegment = mActive ? 1 : 0;
+            mWriter = std::thread([this] { writeLoop(); });
+            mArmed = true;
         }
-        void emit(Clock::time_point now, bool final = false)
-        {
-            if (!mFrames) return;
-            const double duration = std::max(0.001, ms(now - mWindowStart));
-            std::ostringstream out;
-            out.imbue(std::locale::classic());
-            out.precision(12);
-            const auto row = [&](const std::string& name, Count ops, Count peak, Count peakFrame,
-                                 Count time, Count peakTime, Count timeFrame, Count calls, Count callPeak, Count callFrame)
-            {
-                out << mSession << ',' << ms(now - mStart) << ',' << duration << ',' << mFrames
-                    << ',' << mMaxFrameMs << ',' << quote(name) << ',' << ops << ','
-                    << ops * 1000.0 / duration << ',' << peak << ',' << peakFrame << ','
-                    << mDropped << ',' << mDroppedSpikes << ',' << mTiming << ',' << nsToMs(time)
-                    << ',' << nsToMs(time) * 1000.0 / duration << ',' << nsToMs(peakTime) << ','
-                    << timeFrame << ',' << calls << ',' << nsToMs(callPeak) << ',' << callFrame << '\n';
-            };
-            row("<all scripts>", mTotal, mPeak, mPeakFrame, mTotalTime, mPeakTime, mPeakTimeFrame,
-                mTotalCalls, mCallPeak, mCallPeakFrame);
-            for (Slot* s : mWindowSlots)
-            {
-                row(s->name, s->window, s->peak, s->peakFrame, s->windowTime, s->peakTime,
-                    s->peakTimeFrame, s->windowCalls, s->callPeak, s->callPeakFrame);
-                s->windowTime = s->peakTime = s->peakTimeFrame = 0;
-                s->windowCalls = s->callPeak = s->callPeakFrame = 0;
-                s->window = s->peak = s->peakFrame = 0;
-            }
-            Batch batch{out.str(), std::move(mSpikes)};
-            mSpikes.clear();
-            {
-                // Only the writer performs file I/O, never the Lua thread.
-                std::lock_guard<std::mutex> lock(mMutex);
-                if (final || mQueue.size() < 8) mQueue.push_back(std::move(batch));
-                else { ++mDropped; mDroppedSpikes += mWindowSpikeFrames; }
-            }
-            mReady.notify_one();
-            mWindowSlots.clear();
-            mFrames = mTotal = mPeak = mPeakFrame = 0;
-            mMaxFrameMs = 0;
-            mTotalTime = mPeakTime = mPeakTimeFrame = 0;
-            mTotalCalls = mCallPeak = mCallPeakFrame = mWindowSpikeFrames = 0;
-            mWindowStart = now;
-        }
-        void finish(Clock::time_point now)
-        {
-            const double frameMs = ms(now - mLast);
-            mLast = now;
-            ++mFrame; ++mFrames;
-            mMaxFrameMs = std::max(mMaxFrameMs, frameMs);
-            Count total = 0, time = 0, calls = 0, maxCall = 0;
-            bool spike = mSpikeMs && frameMs >= mSpikeMs;
-            for (Slot* s : mTouched)
-            {
-                total += s->frame;
-                if (!s->window && !s->windowCalls) mWindowSlots.push_back(s);
-                time += s->frameTime;
-                calls += s->frameCalls;
-                maxCall = std::max(maxCall, s->frameCallPeak);
-                s->windowTime += s->frameTime;
-                s->windowCalls += s->frameCalls;
-                if (s->frameTime > s->peakTime) { s->peakTime = s->frameTime; s->peakTimeFrame = mFrame; }
-                if (s->frameCallPeak > s->callPeak) { s->callPeak = s->frameCallPeak; s->callPeakFrame = mFrame; }
-                s->window += s->frame;
-                if (s->frame > s->peak) { s->peak = s->frame; s->peakFrame = mFrame; }
-                if (mSpikeOps && s->frame >= mSpikeOps) spike = true;
-            }
-            mTotal += total;
-            mTotalTime += time;
-            mTotalCalls += calls;
-            if (time > mPeakTime) { mPeakTime = time; mPeakTimeFrame = mFrame; }
-            if (maxCall > mCallPeak) { mCallPeak = maxCall; mCallPeakFrame = mFrame; }
-            if (mTiming && mSpikeLuaMs && nsToMs(time) >= mSpikeLuaMs) spike = true;
-            if (total > mPeak) { mPeak = total; mPeakFrame = mFrame; }
-            if (spike)
-            {
-                // Cap burst memory even when all intervals are being captured.
-                if (mSpikes.size() < 4 * 1024 * 1024)
-                {
-                    std::ostringstream out;
-                    out.imbue(std::locale::classic());
-                    out.precision(12);
-                    const auto row = [&](const std::string& name, Count ops, Count scriptTime, Count scriptCalls, Count callPeak)
-                    {
-                        out << mSession << ',' << ms(now - mStart) << ',' << mFrame << ','
-                            << frameMs << ',' << total << ',' << quote(name) << ',' << ops << ','
-                            << mTiming << ',' << nsToMs(time) << ',' << nsToMs(scriptTime)
-                            << ',' << scriptCalls << ',' << nsToMs(callPeak) << '\n';
-                    };
-                    row("<all scripts>", total, time, calls, maxCall);
-                    for (const Slot* s : mTouched) row(s->name, s->frame, s->frameTime, s->frameCalls, s->frameCallPeak);
-                    auto rows = out.str();
-                    if (rows.size() <= 4 * 1024 * 1024 - mSpikes.size())
-                    { mSpikes += rows; ++mWindowSpikeFrames; }
-                    else ++mDroppedSpikes;
-                }
-                else ++mDroppedSpikes;
-            }
-            for (Slot* s : mTouched)
-                s->frame = s->frameTime = s->frameCalls = s->frameCallPeak = 0;
-            mTouched.clear();
-            // Resolve script IDs once per interval between engine updates:
-            // indices may be reused after a configuration reload.
-            std::fill(mLookup.begin(), mLookup.end(), nullptr);
-            if (ms(now - mWindowStart) >= mInterval) emit(now);
-        }
+        void writeLoop() noexcept;
+        void writeMods(const Batch&, std::ostream&) const;
+        void writeBatch(const Batch&, std::ostream&, std::ostream&) const;
+
     public:
+        bool detailed() const noexcept { return mDetailed; }
+        // Resolve only once per script ID, outside the timed call. Keep local paths private.
+        static std::string modName(std::string_view path, std::string_view archive)
+        {
+            if (path.substr(0, 12) == "scripts/omw/")
+                return "core|OpenMW";
+            if (path.substr(0, 8) == "scripts/")
+                path.remove_prefix(8);
+            auto folder = path.substr(0, path.find_first_of("/\\"));
+            const bool bsa = archive.substr(0, 5) == "BSA: ";
+            if (bsa || archive.substr(0, 5) == "DIR: ")
+                archive.remove_prefix(5);
+            while (!archive.empty() && (archive.back() == '/' || archive.back() == '\\'))
+                archive.remove_suffix(1);
+            const auto sep = archive.find_last_of("/\\");
+            auto leaf = sep == std::string_view::npos ? archive : archive.substr(sep + 1);
+            std::string lower(leaf);
+            for (char& ch : lower)
+                if (ch >= 'A' && ch <= 'Z')
+                    ch = static_cast<char>(ch + ('a' - 'A'));
+            if (bsa && !leaf.empty())
+                return "archive|" + std::string(leaf);
+            if (leaf.empty() || leaf == "." || leaf == ".." || lower == "data files" || lower == "data"
+                || lower == "resources" || lower == "vfs" || lower == "openmw" || lower == "mods"
+                || lower == "morrowind" || lower == "datafiles" || leaf.back() == ':')
+                return "folder|" + std::string(folder);
+            return "mod|" + std::string(leaf);
+        }
         LuaOpsRecorder() = default;
         LuaOpsRecorder(const LuaOpsRecorder&) = delete;
         LuaOpsRecorder& operator=(const LuaOpsRecorder&) = delete;
@@ -288,14 +348,13 @@ namespace LuaUtil
         {
             try
             {
-                if (mEnabled && !mWriterFailed)
-                {
-                    const auto now = Clock::now();
-                    if (!mTouched.empty()) finish(now);
-                    emit(now, true);
-                }
+                if (mActive)
+                    finish(Clock::now(), mHeap, true);
             }
-            catch (...) { fail(); }
+            catch (...)
+            {
+                fail();
+            }
             if (mWriter.joinable())
             {
                 {
@@ -305,80 +364,178 @@ namespace LuaUtil
                 mReady.notify_one();
                 mWriter.join();
             }
-            if (mDropped || mDroppedSpikes)
-                std::cerr << "Lua ops recorder dropped windows=" << mDropped
-                          << ", spike frames=" << mDroppedSpikes << '\n';
+            if (mDropped)
+                std::cerr << "Lua profiler lost " << mLostFrames << " intervals in " << mDropped << " windows\n";
         }
-        // Scope around LuaUtil::call(ScriptId, ...). Includes synchronous native API work
-        // and subtracts nested attributed calls, so cross-script reentry is not counted twice.
-        // When disabled, no clock reads, allocations or path resolution are performed.
         class CallScope
         {
-            LuaOpsRecorder* mRecorder = nullptr;
-            Slot* mSlot = nullptr;
-            TimingContext mContext;
+            LuaOpsRecorder* mOwner = nullptr;
+            Context mCtx;
+
         public:
-            template<class Path>
-            CallScope(LuaOpsRecorder* recorder, int index, Path&& path) noexcept
+            template <class Path>
+            CallScope(LuaOpsRecorder* owner, int index, std::string_view handler, Path&& path) noexcept
             {
-                if (!recorder || !recorder->mEnabled || !recorder->mTiming || index < 0) return;
+                if (!owner || !owner->mActive || index < 0)
+                    return;
                 try
                 {
-                    mSlot = recorder->lookup(index, std::forward<Path>(path));
-                    mContext.parent = recorder->mCurrentCall;
-                    mContext.start = Clock::now();
-                    recorder->mCurrentCall = &mContext;
-                    mRecorder = recorder;
+                    mCtx.slot = owner->resolve(index, handler, std::forward<Path>(path));
+                    mCtx.parent = owner->mCurrent;
+                    owner->mCurrent = &mCtx;
+                    mOwner = owner;
+                    if (owner->mTiming)
+                        mCtx.start = Clock::now();
+                    if (owner->mCpu)
+                        mCtx.before = threadCpu();
                 }
-                catch (...) { recorder->fail(); }
+                catch (...)
+                {
+                    owner->fail();
+                }
             }
             CallScope(const CallScope&) = delete;
             CallScope& operator=(const CallScope&) = delete;
             ~CallScope() noexcept
             {
-                if (!mRecorder) return;
-                const auto elapsed = Clock::now() - mContext.start;
-                mRecorder->mCurrentCall = mContext.parent;
-                if (mContext.parent) mContext.parent->children += elapsed;
-                if (!mRecorder->mEnabled) return;
-                const auto own = std::max(Clock::duration::zero(), elapsed - mContext.children);
-                const auto ns = static_cast<Count>(std::chrono::duration_cast<std::chrono::nanoseconds>(own).count());
-                try
+                if (!mOwner)
+                    return;
+                auto* parent = mCtx.parent;
+                mOwner->mCurrent = parent;
+                if (!mOwner->mTiming)
+                    return;
+                auto& d = mCtx.slot->data;
+                if (mOwner->mCpu)
                 {
-                    mRecorder->touch(mSlot);
-                    mSlot->frameTime += ns;
-                    ++mSlot->frameCalls;
-                    mSlot->frameCallPeak = std::max(mSlot->frameCallPeak, ns);
+                    const auto after = threadCpu();
+                    const auto& before = mCtx.before;
+                    const U time = delta(after.time, before.time), cycles = delta(after.cycles, before.cycles);
+                    if (!before.valid || !after.valid || mCtx.cpuError || after.time < before.time
+                        || after.cycles < before.cycles)
+                    {
+                        ++d.failed;
+                        if (parent)
+                            parent->cpuError = true;
+                    }
+                    else
+                    {
+                        d.cpu += delta(time, mCtx.nestedCpu);
+                        d.cycles += delta(cycles, mCtx.nestedCycles);
+                        if (parent)
+                        {
+                            parent->nestedCpu += time;
+                            parent->nestedCycles += cycles;
+                        }
+                    }
                 }
-                catch (...) { mRecorder->fail(); }
+                const U elapsed = ns(Clock::now() - mCtx.start);
+                if (parent)
+                    parent->nestedNs += elapsed;
+                const U own = delta(elapsed, mCtx.nestedNs);
+                d.wall += own;
+                ++d.calls;
+                d.longest = std::max(d.longest, own);
             }
         };
-        void invalidateLookup() noexcept { std::fill(mLookup.begin(), mLookup.end(), nullptr); }
-        // Called by the existing engine instruction hook.
-        template<class Path>
-        void record(int index, Count count, Path&& path) noexcept
+        void record(U count) noexcept
         {
-            if (!mEnabled || index < 0 || !count) return;
+            if (mCurrent)
+                mCurrent->slot->data.ops += count;
+        }
+        // Successful positive growth only. No clock, lookup or allocation in this path.
+        void allocation(std::size_t oldSize, std::size_t newSize) noexcept
+        {
+            if (!mActive || !mAlloc || newSize <= oldSize)
+                return;
+            if (!mCurrent)
+            {
+                if (!mDetailed)
+                    return;
+                mPending.otherBytes += newSize - oldSize;
+                return;
+            }
+            auto& d = mCurrent->slot->data;
+            d.bytes += newSize - oldSize;
+            ++d.growths;
+        }
+        template <class Fn>
+        int collect(bool full, Fn&& fn)
+        {
+            if (!mActive || !mDetailed || !mTiming)
+                return fn();
+            const auto begin = Clock::now();
+            const int result = fn();
+            mPending.gc += ns(Clock::now() - begin);
+            if (full)
+                ++mPending.full;
+            else
+                ++mPending.steps;
+            return result;
+        }
+        void invalidateLookup() noexcept { std::fill(mCache.begin(), mCache.end(), nullptr); }
+        void frame(U heap) noexcept
+        {
             try
             {
-                Slot* slot = lookup(index, std::forward<Path>(path));
-                touch(slot);
-                slot->frame += count;
+                mHeap = heap;
+                if (!mStarted)
+                    start(Clock::now());
+                else if (mActive)
+                    finish(Clock::now(), heap, false);
             }
-            catch (...) { fail(); }
+            catch (...)
+            {
+                fail();
+            }
         }
-        // One boundary per LuaManager update (not a GPU presentation timestamp).
-        void frame() noexcept
+        std::string command(const std::string& cmd, U heap)
         {
+            if (cmd != "luaprof" && cmd != "luaprof status" && cmd != "luaprof mark"
+                && cmd.rfind("luaprof mark ", 0) != 0)
+                return {};
+            if (!mArmed || mFailed)
+                return "Lua profiler unavailable. Check launcher, settings and output path.";
+            if (mCurrent)
+                return "Lua profiler is busy. Try again.";
             try
             {
-                if (!mStarted) { start(); return; }
-                if (!mEnabled) return;
-                if (mWriterFailed) { mEnabled = false; return; }
-                // Do not split an in-flight callback across update boundaries.
-                if (!mCurrentCall) finish(Clock::now());
+                if (cmd == "luaprof")
+                {
+                    if (mActive)
+                    {
+                        finish(Clock::now(), heap, true);
+                        mActive = false;
+                    }
+                    else
+                    {
+                        mWindow = mLast = Clock::now();
+                        mActive = true;
+                        ++mSegment;
+                    }
+                }
+                else if (cmd.rfind("luaprof mark", 0) == 0)
+                {
+                    if (!mDetailed)
+                        return "Markers require detailed mode.";
+                    if (!mActive)
+                        return "Lua profiler paused. Use luaprof to resume.";
+                    if (!mPending.mark.empty())
+                        mPending.mark += " / ";
+                    mPending.mark += cmd.size() > 13 ? cmd.substr(13, 100) : "marker";
+                    mPending.mark.resize(std::min<std::size_t>(mPending.mark.size(), 256));
+                    return "Lua profiler marker added.";
+                }
+                return std::string("Lua profiler ") + (mActive ? "recording" : "paused") + " | segment "
+                    + std::to_string(mSegment) + " | updates " + std::to_string(mFrame);
             }
-            catch (...) { fail(); }
+            catch (...)
+            {
+                fail();
+                return "Lua profiler recorder error.";
+            }
         }
+
+    private:
+        U mHeap = 0;
     };
 }

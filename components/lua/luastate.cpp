@@ -63,6 +63,14 @@ namespace LuaUtil
 
     bool LuaState::sProfilerEnabled = true;
 
+    std::string LuaState::profilerName(int index) const
+    {
+        const auto& path = getConfiguration()[index].mScriptPath;
+        if (mOpsRecorder.detailed())
+            return std::string(path.value());
+        return LuaOpsRecorder::modName(path.value(), mVFS ? mVFS->getArchive(path) : std::string{});
+    }
+
     void LuaState::countHook(lua_State* state, lua_Debug* /*ar*/)
     {
         LuaState* self;
@@ -71,10 +79,7 @@ namespace LuaUtil
             return;
         const ScriptId& activeScript = self->mActiveScriptIdStack.back();
         activeScript.mContainer->addInstructionCount(activeScript.mIndex, countHookStep);
-        // OPENMW_LUA_OPS_RECORDER
-        self->mOpsRecorder.record(activeScript.mIndex, countHookStep, [&]() -> decltype(auto) {
-            return (self->getConfiguration()[activeScript.mIndex].mScriptPath.value());
-        });
+        self->mOpsRecorder.record(countHookStep);
         self->mWatchdogInstructionCounter += countHookStep;
         if (self->mSettings.mInstructionLimit > 0
             && self->mWatchdogInstructionCounter > self->mSettings.mInstructionLimit)
@@ -125,6 +130,7 @@ namespace LuaUtil
         }
         self->mTotalMemoryUsage += smallAllocDelta + bigAllocDelta;
         self->mSmallAllocMemoryUsage += smallAllocDelta;
+        self->mOpsRecorder.allocation(osize, nsize);
 
         if (bigAllocDelta != 0)
         {
@@ -379,6 +385,7 @@ namespace LuaUtil
                            .get<sol::optional<ScriptId>>(ScriptsContainer::sScriptIdKey)
                            .value_or(ScriptId{});
 
+        scriptId.mProfileHandler = "package";
         auto maybeRunLoader = [&hiddenData, scriptId](const sol::object& package) -> sol::object {
             if (package.is<sol::function>())
                 return call(scriptId, package.as<sol::function>(), hiddenData);
@@ -393,6 +400,7 @@ namespace LuaUtil
         env["require"] = mSol["requireGen"](env, loaded, mSol["loadFromVFS"]);
 
         sol::set_environment(env, script);
+        scriptId.mProfileHandler = "scriptStart";
         return call(scriptId, script);
     }
 
@@ -493,3 +501,5 @@ namespace LuaUtil
         return std::string("Value \"") + toString(obj) + std::string("\" can not be casted to ") + typeName;
     }
 }
+
+#include "luaopswriter.inl" // OPENMW_LUA_PROFILER_V3

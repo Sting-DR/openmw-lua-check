@@ -246,7 +246,7 @@ namespace MWLua
 
     void LuaManager::update()
     {
-        mLua.finishOpsFrame(); // OPENMW_LUA_OPS_RECORDER
+        mLua.finishOpsFrame();
         if (mPlayer.isEmpty())
             return; // The game is not started yet.
 
@@ -316,7 +316,7 @@ namespace MWLua
 
     bool LuaManager::gcStep(int steps)
     {
-        return lua_gc(mLua.unsafeState(), LUA_GCSTEP, steps) == 1;
+        return mLua.profiler().collect(false, [&] { return lua_gc(mLua.unsafeState(), LUA_GCSTEP, steps); }) == 1;
     }
 
     void LuaManager::objectTeleported(const MWWorld::Ptr& ptr)
@@ -456,7 +456,7 @@ namespace MWLua
         mQueuedAutoStartedScripts.clear();
         clearObjectCaches(mLua.unsafeState());
         for (int i = 0; i < 5; ++i)
-            lua_gc(mLua.unsafeState(), LUA_GCCOLLECT, 0);
+            mLua.profiler().collect(true, [&] { return lua_gc(mLua.unsafeState(), LUA_GCCOLLECT, 0); });
     }
 
     void LuaManager::setupPlayer(const MWWorld::Ptr& ptr)
@@ -959,7 +959,7 @@ namespace MWLua
             localData[id] = std::move(data);
         }
 
-        mLua.invalidateOpsLookup(); // OPENMW_LUA_TIMING_V2
+        mLua.profiler().invalidateLookup();
         initConfiguration(true);
 
         mMenuScripts.removeAllScripts();
@@ -991,6 +991,16 @@ namespace MWLua
     void LuaManager::handleConsoleCommand(
         const std::string& consoleMode, const std::string& command, const MWWorld::Ptr& selectedPtr)
     {
+        if (consoleMode.empty() && command.rfind("luaprof", 0) == 0)
+        {
+            const std::string reply = mLua.profileCommand(command);
+            if (!reply.empty())
+            {
+                MWBase::Environment::get().getWindowManager()->printToConsole(
+                    reply + "\n", MWBase::WindowManager::sConsoleColor_Info);
+                return;
+            }
+        }
         PlayerScripts* playerScripts = nullptr;
         if (!mPlayer.isEmpty())
             playerScripts = dynamic_cast<PlayerScripts*>(mPlayer.getRefData().getLuaScripts());
