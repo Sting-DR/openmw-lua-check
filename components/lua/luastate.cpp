@@ -71,6 +71,10 @@ namespace LuaUtil
             return;
         const ScriptId& activeScript = self->mActiveScriptIdStack.back();
         activeScript.mContainer->addInstructionCount(activeScript.mIndex, countHookStep);
+        // OPENMW_LUA_OPS_RECORDER
+        self->mOpsRecorder.record(activeScript.mIndex, countHookStep, [&]() -> decltype(auto) {
+            return (self->getConfiguration()[activeScript.mIndex].mScriptPath.value());
+        });
         self->mWatchdogInstructionCounter += countHookStep;
         if (self->mSettings.mInstructionLimit > 0
             && self->mWatchdogInstructionCounter > self->mSettings.mInstructionLimit)

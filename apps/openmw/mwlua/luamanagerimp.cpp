@@ -246,6 +246,7 @@ namespace MWLua
 
     void LuaManager::update()
     {
+        mLua.finishOpsFrame(); // OPENMW_LUA_OPS_RECORDER
         if (mPlayer.isEmpty())
             return; // The game is not started yet.
 

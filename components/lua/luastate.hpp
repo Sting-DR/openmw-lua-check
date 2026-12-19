@@ -2,6 +2,7 @@
 #define COMPONENTS_LUA_LUASTATE_H
 
 #include <filesystem>
+#include "luaopsrecorder.hpp" // OPENMW_LUA_OPS_RECORDER
 #include <map>
 #include <typeinfo>
 
@@ -161,6 +162,7 @@ namespace LuaUtil
 
         void dropScriptCache() { mCompiledScripts.clear(); }
 
+        void finishOpsFrame() noexcept { mOpsRecorder.frame(); }
         const ScriptsConfiguration& getConfiguration() const { return *mConf; }
 
         // Load internal Lua library. All libraries are loaded in one sandbox and shouldn't be exposed to scripts
@@ -208,6 +210,7 @@ namespace LuaUtil
 
         // Needed to track resource usage per script, must be initialized before mLuaHolder.
         std::vector<ScriptId> mActiveScriptIdStack;
+        LuaOpsRecorder mOpsRecorder;
         uint64_t mWatchdogInstructionCounter = 0;
         std::map<void*, AllocOwner> mBigAllocOwners;
         uint64_t mTotalMemoryUsage = 0;
